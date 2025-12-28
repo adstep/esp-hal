@@ -1,4 +1,12 @@
-use core::marker::PhantomData;
+use core::{
+    marker::PhantomData,
+    pin::Pin,
+    task::{Context, Poll},
+};
+
+#[cfg(all(adc_adc1, adc_adc2))]
+use portable_atomic::{AtomicU32, Ordering};
+use procmacros::handler;
 
 #[cfg(esp32s3)]
 pub use self::calibration::*;
@@ -6,10 +14,15 @@ use super::{AdcCalScheme, AdcCalSource, AdcChannel, AdcConfig, AdcPin, Attenuati
 #[cfg(esp32s3)]
 use crate::efuse::{AdcCalibUnit, Efuse};
 use crate::{
-    peripherals::{APB_SARADC, SENS},
+    Async,
+    Blocking,
+    asynch::AtomicWaker,
+    interrupt::{InterruptConfigurable, InterruptHandler},
+    peripherals::{APB_SARADC, Interrupt, SENS},
     soc::regi2c,
     system::{GenericPeripheralGuard, Peripheral},
 };
+use Interrupt::APB_SARADC as InterruptSource;
 
 mod calibration;
 
@@ -323,6 +336,7 @@ impl super::CalibrationAccess for crate::peripherals::ADC2<'_> {
 /// Analog-to-Digital Converter peripheral driver.
 pub struct Adc<'d, ADC, Dm: crate::DriverMode> {
     _adc: ADC,
+    attenuations: [Option<Attenuation>; NUM_ATTENS],
     active_channel: Option<u8>,
     last_init_code: u16,
     _guard: GenericPeripheralGuard<{ Peripheral::ApbSarAdc as u8 }>,
@@ -392,9 +406,29 @@ where
 
         Adc {
             _adc: adc_instance,
+            attenuations,
             active_channel: None,
             last_init_code: 0,
             _guard: guard,
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Reconfigures the ADC driver to operate in asynchronous mode.
+    pub fn into_async(mut self) -> Adc<'d, ADCI, Async> {
+        acquire_async_adc();
+        self.set_interrupt_handler(adc_interrupt_handler);
+
+        // Reset interrupt flags and disable sampling to normalize state before
+        // entering async mode
+        ADCI::reset();
+
+        Adc {
+            _adc: self._adc,
+            attenuations: self.attenuations,
+            active_channel: self.active_channel,
+            last_init_code: self.last_init_code,
+            _guard: self._guard,
             _phantom: PhantomData,
         }
     }
@@ -482,6 +516,225 @@ where
 
         ADCI::clear_start_sample();
         ADCI::start_sample();
+    }
+}
+
+impl<ADCI> crate::private::Sealed for Adc<'_, ADCI, Blocking> {}
+
+impl<ADCI> InterruptConfigurable for Adc<'_, ADCI, Blocking> {
+    fn set_interrupt_handler(&mut self, handler: InterruptHandler) {
+        for core in crate::system::Cpu::other() {
+            crate::interrupt::disable(core, InterruptSource);
+        }
+        unsafe { crate::interrupt::bind_interrupt(InterruptSource, handler.handler()) };
+        unwrap!(crate::interrupt::enable(
+            InterruptSource,
+            handler.priority()
+        ));
+    }
+}
+
+impl<'d, ADCI> Adc<'d, ADCI, Async>
+where
+    ADCI: RegisterAccess + 'd,
+{
+    /// Create a new instance in [crate::Blocking] mode.
+    pub fn into_blocking(self) -> Adc<'d, ADCI, Blocking> {
+        if release_async_adc() {
+            // Disable ADC interrupt on all cores if the last async ADC instance is disabled
+            for cpu in crate::system::Cpu::all() {
+                crate::interrupt::disable(cpu, InterruptSource);
+            }
+        }
+        Adc {
+            _adc: self._adc,
+            attenuations: self.attenuations,
+            active_channel: self.active_channel,
+            last_init_code: self.last_init_code,
+            _guard: self._guard,
+            _phantom: PhantomData,
+        }
+    }
+
+    /// Request that the ADC begin a conversion on the specified pin
+    ///
+    /// This method takes an [AdcPin](super::AdcPin) reference, as it is
+    /// expected that the ADC will be able to sample whatever channel
+    /// underlies the pin.
+    pub async fn read_oneshot<PIN, CS>(&mut self, pin: &mut super::AdcPin<PIN, ADCI, CS>) -> u16
+    where
+        ADCI: Instance,
+        PIN: super::AdcChannel,
+        CS: super::AdcCalScheme<ADCI>,
+    {
+        let channel = pin.pin.adc_channel();
+        if self.attenuations[channel as usize].is_none() {
+            panic!("Channel {} is not configured for reading!", channel);
+        }
+
+        // Set ADC unit calibration according used scheme for pin
+        let init_code = pin.cal_scheme.adc_cal();
+        if self.last_init_code != init_code {
+            ADCI::calibration_init();
+            ADCI::set_init_code(init_code);
+            self.last_init_code = init_code;
+        }
+
+        ADCI::set_en_pad(pin.pin.adc_channel());
+        ADCI::clear_start_sample();
+        ADCI::start_sample();
+
+        // Wait for ADC to finish conversion and get value
+        let adc_ready_future = AdcFuture::new(self);
+        adc_ready_future.await;
+        let converted_value = ADCI::read_data();
+
+        ADCI::reset();
+
+        // Postprocess converted value according to calibration scheme used for pin
+        pin.cal_scheme.adc_val(converted_value)
+    }
+}
+
+#[cfg(all(adc_adc1, adc_adc2))]
+static ASYNC_ADC_COUNT: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn acquire_async_adc() {
+    #[cfg(all(adc_adc1, adc_adc2))]
+    ASYNC_ADC_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(super) fn release_async_adc() -> bool {
+    cfg_if::cfg_if! {
+        if #[cfg(all(adc_adc1, adc_adc2))] {
+            ASYNC_ADC_COUNT.fetch_sub(1, Ordering::Relaxed) == 1
+        } else {
+            true
+        }
+    }
+}
+
+#[handler]
+pub(crate) fn adc_interrupt_handler() {
+    let saradc = APB_SARADC::regs();
+    let interrupt_status = saradc.int_st().read();
+
+    #[cfg(adc_adc1)]
+    if interrupt_status.adc1_done().bit_is_set() {
+        unsafe { handle_async(crate::peripherals::ADC1::steal()) }
+    }
+
+    #[cfg(adc_adc2)]
+    if interrupt_status.adc2_done().bit_is_set() {
+        unsafe { handle_async(crate::peripherals::ADC2::steal()) }
+    }
+}
+
+fn handle_async<ADCI: Instance>(_instance: ADCI) {
+    ADCI::waker().wake();
+    ADCI::unlisten();
+}
+
+/// Enable asynchronous access.
+pub trait Instance: crate::private::Sealed {
+    /// Enable the ADC interrupt
+    fn listen();
+
+    /// Disable the ADC interrupt
+    fn unlisten();
+
+    /// Clear the ADC interrupt
+    fn clear_interrupt();
+
+    /// Obtain the waker for the ADC interrupt
+    fn waker() -> &'static AtomicWaker;
+}
+
+#[cfg(adc_adc1)]
+impl Instance for crate::peripherals::ADC1<'_> {
+    fn listen() {
+        APB_SARADC::regs()
+            .int_ena()
+            .modify(|_, w| w.adc1_done().set_bit());
+    }
+
+    fn unlisten() {
+        APB_SARADC::regs()
+            .int_ena()
+            .modify(|_, w| w.adc1_done().clear_bit());
+    }
+
+    fn clear_interrupt() {
+        APB_SARADC::regs()
+            .int_clr()
+            .write(|w| w.adc1_done().clear_bit_by_one());
+    }
+
+    fn waker() -> &'static AtomicWaker {
+        static WAKER: AtomicWaker = AtomicWaker::new();
+
+        &WAKER
+    }
+}
+
+#[cfg(adc_adc2)]
+impl Instance for crate::peripherals::ADC2<'_> {
+    fn listen() {
+        APB_SARADC::regs()
+            .int_ena()
+            .modify(|_, w| w.adc2_done().set_bit());
+    }
+
+    fn unlisten() {
+        APB_SARADC::regs()
+            .int_ena()
+            .modify(|_, w| w.adc2_done().clear_bit());
+    }
+
+    fn clear_interrupt() {
+        APB_SARADC::regs()
+            .int_clr()
+            .write(|w| w.adc2_done().clear_bit_by_one());
+    }
+
+    fn waker() -> &'static AtomicWaker {
+        static WAKER: AtomicWaker = AtomicWaker::new();
+
+        &WAKER
+    }
+}
+
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub(crate) struct AdcFuture<ADCI: Instance> {
+    phantom: PhantomData<ADCI>,
+}
+
+impl<ADCI: Instance> AdcFuture<ADCI> {
+    pub fn new(_self: &super::Adc<'_, ADCI, Async>) -> Self {
+        Self {
+            phantom: PhantomData,
+        }
+    }
+}
+
+impl<ADCI: Instance + super::RegisterAccess> core::future::Future for AdcFuture<ADCI> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if ADCI::is_done() {
+            ADCI::clear_interrupt();
+            Poll::Ready(())
+        } else {
+            ADCI::waker().register(cx.waker());
+            ADCI::listen();
+            Poll::Pending
+        }
+    }
+}
+
+impl<ADCI: Instance> Drop for AdcFuture<ADCI> {
+    fn drop(&mut self) {
+        ADCI::unlisten();
     }
 }
 
