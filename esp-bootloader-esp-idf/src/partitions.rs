@@ -674,7 +674,12 @@ where
             return Err(Error::OutOfBounds);
         }
 
-        if !self.range().contains(&address_to) {
+        // `Range::contains` uses half-open semantics `[start, end)`, so the
+        // previous `!self.range().contains(&address_to)` check rejected the
+        // last sector of every partition (where `address_to == range.end`
+        // is the correct exclusive upper bound for a valid erase). Compare
+        // against `range.end` directly so a full-partition erase succeeds.
+        if address_to > self.range().end {
             return Err(Error::OutOfBounds);
         }
 
